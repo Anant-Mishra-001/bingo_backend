@@ -8,6 +8,7 @@ export interface ActiveGame {
   selectedNumbers: Set<number>;
   winnerPlayerId?: string;
   timerExpiresAt?: number;
+  pausedTurnRemainingMs?: number;
   pendingSelection?: {
     number: number;
     selectorPlayerId: string;

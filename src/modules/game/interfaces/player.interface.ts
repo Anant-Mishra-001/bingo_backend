@@ -2,7 +2,9 @@ import { Board } from "./board.interface";
 
 export interface Player {
   playerId: string;
-  socketId: string;
+  socketId?: string;
+  resumeToken: string;
+  disconnectExpiresAt?: number;
   username: string;
   board?: Board; // Board can be optional before user submits
   completedLines: number;

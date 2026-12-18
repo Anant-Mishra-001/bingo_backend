@@ -5,7 +5,6 @@ import {
   ConnectedSocket,
   MessageBody,
   OnGatewayDisconnect,
-  OnGatewayConnection,
 } from "@nestjs/websockets";
 import { Server, Socket } from "socket.io";
 import { GameService } from "../services/game.service";
@@ -30,14 +29,11 @@ export class GameGateway implements OnGatewayDisconnect {
 
 
   constructor(private readonly gameService: GameService) {
-    this.gameService.onGameUpdated = (roomCode: string, game: ActiveGame) => {
-      this.server.to(roomCode).emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
+    this.gameService.onGameUpdated = (_roomCode: string, game: ActiveGame) => {
+      this.emitGameState(game);
     };
-    this.gameService.onGameOver = (roomCode: string, game: ActiveGame) => {
-      this.server.to(roomCode).emit(SocketEvents.GAME_OVER, {
-        winnerPlayerId: game.winnerPlayerId,
-        game: this.serializeGame(game),
-      });
+    this.gameService.onGameOver = (_roomCode: string, game: ActiveGame) => {
+      this.emitGameState(game, SocketEvents.GAME_OVER);
     };
   }
 
@@ -47,7 +43,7 @@ export class GameGateway implements OnGatewayDisconnect {
     if (roomCode) {
       const game = this.gameService.getGame(roomCode);
       if (game) {
-        this.server.to(roomCode).emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
+        this.emitGameState(game);
       }
     }
   }
@@ -62,10 +58,9 @@ export class GameGateway implements OnGatewayDisconnect {
   ) {
     try {
       const game = await this.gameService.createRoom(payload.username, client.id);
-      client.join(game.roomCode);
-
+      if (!await this.attachClient(client, game)) return;
       client.emit(SocketEvents.ROOM_CREATED, { roomCode: game.roomCode });
-      this.server.to(game.roomCode).emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
+      this.emitGameState(game);
     } catch (err: any) {
       client.emit(SocketEvents.ERROR, { message: err.message || 'Error creating room' });
     }
@@ -79,40 +74,58 @@ export class GameGateway implements OnGatewayDisconnect {
   ) {
     try {
       const game = await this.gameService.joinRoom(payload.roomCode, payload.username, client.id);
-      await client.join(game.roomCode);
+      if (!await this.attachClient(client, game)) return;
 
-      // Send to the joining client directly to guarantee receipt
-      client.emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
-
-      // Broadcast to other room members
+      const player = game.players.find(p => p.socketId === client.id);
       this.server.to(game.roomCode).emit(SocketEvents.PLAYER_JOINED, {
-        username: payload.username,
-        playerId: client.id,
+        username: player?.username,
+        playerId: player?.playerId,
       });
-      this.server.to(game.roomCode).emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
+      this.emitGameState(game);
     } catch (err: any) {
       client.emit(SocketEvents.ERROR, { message: err.message || 'Error joining room' });
     }
   }
 
-  @UsePipes(new ValidationPipe({ transform: true }))
-  @SubscribeMessage('RECONNECT_GAME')
+  @SubscribeMessage(SocketEvents.RECONNECT_GAME)
   async handleReconnectGame(
     @ConnectedSocket() client: Socket,
-    @MessageBody() payload: { roomCode: string; username: string },
+    @MessageBody() payload: { roomCode: string; resumeToken: string },
   ) {
     try {
-      const game = await this.gameService.reconnectRoom(payload.roomCode, payload.username, client.id);
-      await client.join(game.roomCode);
-
-      // Send to the reconnected client directly to guarantee receipt
-      client.emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
-
-      // Broadcast update to the room
-      this.server.to(game.roomCode).emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
+      if (typeof payload?.roomCode !== 'string' || typeof payload.resumeToken !== 'string') {
+        throw new Error('Invalid game session');
+      }
+      const { game, previousSocketId } = this.gameService.reconnectRoom(
+        payload.roomCode, payload.resumeToken, client.id,
+      );
+      if (previousSocketId && previousSocketId !== client.id) {
+        const previousSocket = this.server.sockets.sockets.get(previousSocketId);
+        await previousSocket?.leave(game.roomCode);
+        previousSocket?.emit(SocketEvents.ROOM_SESSION_ENDED, { message: 'This game resumed in another connection.' });
+      }
+      if (!await this.attachClient(client, game)) return;
+      this.emitGameState(game);
     } catch (err: any) {
-      client.emit(SocketEvents.ERROR, { message: err.message || 'Error reconnecting to room' });
+      client.emit(SocketEvents.ROOM_SESSION_ENDED, { message: err.message || 'Error reconnecting to room' });
     }
+  }
+
+  private async attachClient(client: Socket, game: ActiveGame): Promise<boolean> {
+    if (client.connected) await client.join(game.roomCode);
+    if (!client.connected) {
+      await this.handleDisconnect(client);
+      return false;
+    }
+
+    const player = game.players.find(p => p.socketId === client.id);
+    if (!player) return false;
+    client.emit(SocketEvents.ROOM_SESSION, {
+      roomCode: game.roomCode,
+      playerId: player.playerId,
+      resumeToken: player.resumeToken,
+    });
+    return true;
   }
 
   @SubscribeMessage(SocketEvents.SEND_CHAT)
@@ -147,7 +160,7 @@ export class GameGateway implements OnGatewayDisconnect {
     try {
       const game = await this.gameService.submitBoard(payload.roomCode, client.id, payload.board);
 
-      this.server.to(game.roomCode).emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
+      this.emitGameState(game);
 
       if (game.status === 'PLAYING') {
         this.server.to(game.roomCode).emit(SocketEvents.GAME_STARTED, {
@@ -166,24 +179,21 @@ export class GameGateway implements OnGatewayDisconnect {
     @MessageBody() payload: SelectNumberDto,
   ) {
     try {
-      const { game, lastMove } = await this.gameService.selectNumber(
+      const { game } = await this.gameService.selectNumber(
         payload.roomCode,
         client.id,
         payload.number,
       );
 
       this.server.to(game.roomCode).emit(SocketEvents.NUMBER_SELECTED, {
-        playerId: client.id,
+        playerId: game.players.find(p => p.socketId === client.id)?.playerId,
         number: payload.number,
       });
 
-      this.server.to(game.roomCode).emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
+      this.emitGameState(game);
 
       if (game.status === 'FINISHED') {
-        this.server.to(game.roomCode).emit(SocketEvents.GAME_OVER, {
-          winnerPlayerId: game.winnerPlayerId,
-          game: this.serializeGame(game),
-        });
+        this.emitGameState(game, SocketEvents.GAME_OVER);
       } else {
         this.server.to(game.roomCode).emit(SocketEvents.TURN_CHANGED, {
           currentTurnPlayerId: game.currentTurnPlayerId,
@@ -201,7 +211,7 @@ export class GameGateway implements OnGatewayDisconnect {
   ) {
     try {
       const game = await this.gameService.requestPlayAgain(payload.roomCode, client.id);
-      this.server.to(game.roomCode).emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
+      this.emitGameState(game);
     } catch (err: any) {
       client.emit(SocketEvents.ERROR, { message: err.message || 'Error requesting play again' });
     }
@@ -218,7 +228,7 @@ export class GameGateway implements OnGatewayDisconnect {
 
       const game = this.gameService.getGame(payload.roomCode);
       if (game) {
-        this.server.to(payload.roomCode).emit(SocketEvents.GAME_UPDATED, this.serializeGame(game));
+        this.emitGameState(game);
       }
     } catch (err: any) {
       client.emit(SocketEvents.ERROR, { message: err.message || 'Error leaving room' });
@@ -236,7 +246,21 @@ export class GameGateway implements OnGatewayDisconnect {
     });
   }
 
-  private serializeGame(game: ActiveGame) {
+  private emitGameState(
+    game: ActiveGame,
+    event: typeof SocketEvents.GAME_UPDATED | typeof SocketEvents.GAME_OVER = SocketEvents.GAME_UPDATED,
+  ) {
+    for (const player of game.players) {
+      if (!player.socketId) continue;
+      const snapshot = this.serializeGame(game, player.playerId);
+      const payload = event === SocketEvents.GAME_OVER
+        ? { winnerPlayerId: game.winnerPlayerId, game: snapshot }
+        : snapshot;
+      this.server.sockets.sockets.get(player.socketId)?.emit(event, payload);
+    }
+  }
+
+  private serializeGame(game: ActiveGame, viewerId: string) {
     return {
       roomCode: game.roomCode,
       status: game.status,
@@ -254,10 +278,10 @@ export class GameGateway implements OnGatewayDisconnect {
         playerId: p.playerId,
         username: p.username,
         completedLines: p.completedLines,
-        completedPatterns: Array.from(p.completedPatterns),
         isReady: p.isReady,
-        // Optional: Hide other player's board values from client to prevent cheating
-        board: p.board,
+        ...(p.playerId === viewerId || game.status === 'FINISHED'
+          ? { board: p.board, completedPatterns: Array.from(p.completedPatterns) }
+          : {}),
       })),
     };
   }

@@ -1,3 +1,4 @@
+import { randomBytes, randomUUID } from 'node:crypto';
 import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
@@ -10,7 +11,6 @@ import { validateBoard } from '../validators/board.validator';
 import { markNumber } from '../engine/board.engine';
 import { calculateCompletedLines } from '../engine/line.engine';
 import { checkWinner } from '../engine/winner.engine';
-import { switchTurn } from '../engine/turn.engine';
 import { BingoUser, BingoUserDocument } from '../schemas/user.schema';
 import { Game as GameSchemaClass, GameDocument } from '../schemas/game.schema';
 
@@ -26,25 +26,39 @@ export class GameService {
     @InjectModel(GameSchemaClass.name) private readonly gameModel: Model<GameDocument>,
   ) { }
 
-  async createRoom(username: string, socketId: string): Promise<ActiveGame> {
-    const roomCode = generateRoomCode();
-
-    // Ensure user exists or create
-    await this.getOrCreateUser(username);
-
-    const host: Player = {
-      playerId: socketId, // Simple playerId mapping to socketId for turn checking
+  private createPlayer(username: string, socketId: string): Player {
+    return {
+      playerId: randomUUID(),
+      resumeToken: randomBytes(32).toString('hex'),
       socketId,
       username,
       completedLines: 0,
       completedPatterns: new Set<string>(),
       isReady: false,
     };
+  }
+
+  private findSocketGame(socketId: string): ActiveGame | undefined {
+    return Array.from(activeGames.values()).find(game =>
+      game.players.some(player => player.socketId === socketId),
+    );
+  }
+
+  async createRoom(username: string, socketId: string): Promise<ActiveGame> {
+    await this.getOrCreateUser(username);
+    if (this.findSocketGame(socketId)) {
+      throw new BadRequestException('Leave your current room first');
+    }
+
+    let roomCode = generateRoomCode();
+    while (activeGames.has(roomCode)) {
+      roomCode = generateRoomCode();
+    }
 
     const game: ActiveGame = {
       roomCode,
       status: 'WAITING',
-      players: [host],
+      players: [this.createPlayer(username, socketId)],
       selectedNumbers: new Set<number>(),
     };
 
@@ -53,38 +67,38 @@ export class GameService {
   }
 
   async joinRoom(roomCode: string, username: string, socketId: string): Promise<ActiveGame> {
-    const game = activeGames.get(roomCode);
-    if (!game) {
+    const existingGame = activeGames.get(roomCode);
+    if (!existingGame) {
       throw new NotFoundException('Room not found');
     }
+    if (existingGame.players.some(player => player.socketId === socketId)) {
+      return existingGame;
+    }
 
+    await this.getOrCreateUser(username);
+
+    // Recheck membership and capacity immediately before committing the join.
+    const game = activeGames.get(roomCode);
+    if (game !== existingGame) {
+      throw new NotFoundException('Room not found');
+    }
+    if (game.players.some(player => player.socketId === socketId)) {
+      return game;
+    }
+    if (this.findSocketGame(socketId)) {
+      throw new BadRequestException('Leave your current room first');
+    }
     if (game.status !== 'WAITING') {
       throw new BadRequestException('Game has already started or finished');
     }
-
     if (game.players.length >= 2) {
       throw new BadRequestException('Room full');
     }
-
-    // Ensure user exists or create
-    await this.getOrCreateUser(username);
-
-    // Prevent duplicate connection by same socket/user in same room
-    const alreadyJoined = game.players.find(p => p.username === username);
-    if (alreadyJoined) {
+    if (game.players.some(player => player.username === username)) {
       throw new BadRequestException('User already joined this room');
     }
 
-    const player: Player = {
-      playerId: socketId,
-      socketId,
-      username,
-      completedLines: 0,
-      completedPatterns: new Set<string>(),
-      isReady: false,
-    };
-
-    game.players.push(player);
+    game.players.push(this.createPlayer(username, socketId));
     return game;
   }
 
@@ -135,12 +149,20 @@ export class GameService {
       throw new BadRequestException('Game is not in PLAYING state');
     }
 
+    if (game.disconnectExpiresAt !== undefined) {
+      throw new BadRequestException('Game is paused while a player reconnects');
+    }
+    const player = game.players.find(p => p.socketId === socketId);
+    if (!player) {
+      throw new NotFoundException('Player not in this room');
+    }
+
     // Check if we are in PHASE_RESPONSE (waiting for opponent to respond/confirm a selected number)
     if (game.pendingSelection) {
       const targetNumber = game.pendingSelection.number;
       const selectorId = game.pendingSelection.selectorPlayerId;
 
-      if (socketId === selectorId) {
+      if (player.playerId === selectorId) {
         throw new BadRequestException('Wait for your opponent to mark the number');
       }
 
@@ -148,8 +170,7 @@ export class GameService {
         throw new BadRequestException(`You must mark the number called by your opponent: ${targetNumber}`);
       }
 
-      const player = game.players.find(p => p.playerId === socketId);
-      if (!player || !player.board) {
+      if (!player.board) {
         throw new BadRequestException('Player board not found');
       }
 
@@ -185,7 +206,7 @@ export class GameService {
       }
 
       const lastMove = {
-        playerId: socketId,
+        playerId: player.playerId,
         number: num,
         createdAt: new Date(),
       };
@@ -206,7 +227,7 @@ export class GameService {
         }
       } else {
         // Switch turn to the responding player (they now get to select the next number)
-        game.currentTurnPlayerId = socketId;
+        game.currentTurnPlayerId = player.playerId;
         this.startTurnTimer(roomCode);
       }
 
@@ -214,7 +235,7 @@ export class GameService {
 
     } else {
       // PHASE_SELECT: Current turn player selecting a number
-      if (game.currentTurnPlayerId !== socketId) {
+      if (game.currentTurnPlayerId !== player.playerId) {
         throw new BadRequestException('It is not your turn');
       }
 
@@ -222,8 +243,7 @@ export class GameService {
         throw new BadRequestException('Number already selected');
       }
 
-      const player = game.players.find(p => p.playerId === socketId);
-      if (!player || !player.board) {
+      if (!player.board) {
         throw new BadRequestException('Player board not found');
       }
 
@@ -246,7 +266,7 @@ export class GameService {
       player.completedLines = calculateCompletedLines(player.board, player.completedPatterns);
 
       const lastMove = {
-        playerId: socketId,
+        playerId: player.playerId,
         number: num,
         createdAt: new Date(),
       };
@@ -269,7 +289,7 @@ export class GameService {
         // Transition to PHASE_RESPONSE for the opponent
         game.pendingSelection = {
           number: num,
-          selectorPlayerId: socketId,
+          selectorPlayerId: player.playerId,
         };
         this.startTurnTimer(roomCode);
       }
@@ -278,16 +298,16 @@ export class GameService {
     }
   }
 
-  private startTurnTimer(roomCode: string) {
+  private startTurnTimer(roomCode: string, durationMs = 30000) {
     this.clearTurnTimer(roomCode);
     const game = activeGames.get(roomCode);
-    if (!game || game.status !== 'PLAYING') return;
+    if (!game || game.status !== 'PLAYING' || game.disconnectExpiresAt !== undefined) return;
 
-    game.timerExpiresAt = Date.now() + 30000;
+    game.timerExpiresAt = Date.now() + durationMs;
 
     const timeout = setTimeout(() => {
       this.handleTimerExpired(roomCode);
-    }, 30000);
+    }, durationMs);
 
     this.gameTimeouts.set(roomCode, timeout);
     
@@ -306,7 +326,7 @@ export class GameService {
 
   private async handleTimerExpired(roomCode: string) {
     const game = activeGames.get(roomCode);
-    if (!game || game.status !== 'PLAYING') return;
+    if (!game || game.status !== 'PLAYING' || game.disconnectedUsername) return;
 
     if (game.pendingSelection) {
       // PHASE_RESPONSE timeout: Opponent missed selecting the called number
@@ -429,6 +449,9 @@ export class GameService {
 
   cleanGame(roomCode: string): void {
     this.clearTurnTimer(roomCode);
+    for (const player of activeGames.get(roomCode)?.players ?? []) {
+      this.clearDisconnectTimer(player);
+    }
     activeGames.delete(roomCode);
   }
 
@@ -436,7 +459,11 @@ export class GameService {
     const game = activeGames.get(roomCode);
     if (!game) return;
 
-    game.players = game.players.filter(p => p.socketId !== socketId);
+    const departing = game.players.find(p => p.socketId === socketId);
+    if (!departing) return;
+    this.clearDisconnectTimer(departing);
+    game.players = game.players.filter(p => p !== departing);
+    this.updateDisconnectState(game);
 
     if (game.players.length === 0) {
       this.cleanGame(roomCode);
@@ -472,8 +499,8 @@ export class GameService {
       game.playAgainRequests = [];
     }
 
-    if (!game.playAgainRequests.includes(socketId)) {
-      game.playAgainRequests.push(socketId);
+    if (!game.playAgainRequests.includes(player.playerId)) {
+      game.playAgainRequests.push(player.playerId);
     }
 
     if (game.playAgainRequests.length === 2) {
@@ -495,129 +522,97 @@ export class GameService {
     return game;
   }
 
-  async reconnectRoom(roomCode: string, username: string, newSocketId: string): Promise<ActiveGame> {
+  reconnectRoom(roomCode: string, resumeToken: string, socketId: string) {
     const game = activeGames.get(roomCode);
-    if (!game) {
-      throw new NotFoundException('Room not found');
+    const player = game?.players.find(p => p.resumeToken === resumeToken);
+    if (!game || !player) {
+      throw new NotFoundException('Saved game session expired');
+    }
+    if (this.findSocketGame(socketId) && player.socketId !== socketId) {
+      throw new BadRequestException('Leave your current room first');
     }
 
-    const player = game.players.find(p => p.username === username);
-    if (!player) {
-      throw new NotFoundException('Player not found in this room');
+    const previousSocketId = player.socketId;
+    this.clearDisconnectTimer(player);
+    player.socketId = socketId;
+    this.updateDisconnectState(game);
+
+    if (game.status === 'PLAYING' && game.disconnectExpiresAt === undefined && !game.timerExpiresAt) {
+      this.startTurnTimer(roomCode, game.pausedTurnRemainingMs);
+      game.pausedTurnRemainingMs = undefined;
     }
 
-    const oldPlayerId = player.playerId;
+    return { game, previousSocketId };
+  }
 
-    // Clear disconnect timeout
-    const disconnectTimeout = this.disconnectTimeouts.get(oldPlayerId);
-    if (disconnectTimeout) {
-      clearTimeout(disconnectTimeout);
-      this.disconnectTimeouts.delete(oldPlayerId);
-    }
+  private clearDisconnectTimer(player: Player) {
+    clearTimeout(this.disconnectTimeouts.get(player.playerId));
+    this.disconnectTimeouts.delete(player.playerId);
+    player.disconnectExpiresAt = undefined;
+  }
 
-    // Reset game disconnect flags
-    game.disconnectedUsername = undefined;
-    game.disconnectExpiresAt = undefined;
-
-    // Update playerId and socketId to the new socket connection
-    player.playerId = newSocketId;
-    player.socketId = newSocketId;
-
-    // Update turn pointer if it was this player's turn
-    if (game.currentTurnPlayerId === oldPlayerId) {
-      game.currentTurnPlayerId = newSocketId;
-    }
-
-    // Update pending selection selector if it was this player's selection
-    if (game.pendingSelection && game.pendingSelection.selectorPlayerId === oldPlayerId) {
-      game.pendingSelection.selectorPlayerId = newSocketId;
-    }
-
-    // Resume the game turn timer
-    if (game.status === 'PLAYING') {
-      this.startTurnTimer(roomCode);
-    }
-
-    return game;
+  private updateDisconnectState(game: ActiveGame) {
+    const disconnected = game.players
+      .filter(player => player.disconnectExpiresAt !== undefined)
+      .sort((a, b) => a.disconnectExpiresAt! - b.disconnectExpiresAt!)[0];
+    game.disconnectedUsername = disconnected?.username;
+    game.disconnectExpiresAt = disconnected?.disconnectExpiresAt;
   }
 
   async handlePlayerDisconnect(socketId: string): Promise<string | undefined> {
-    // Find active game that contains this socketId
-    let targetRoomCode: string | undefined = undefined;
-    let targetGame: ActiveGame | undefined = undefined;
+    const game = this.findSocketGame(socketId);
+    const player = game?.players.find(p => p.socketId === socketId);
+    if (!game || !player) return;
 
-    for (const [code, game] of activeGames.entries()) {
-      const hasPlayer = game.players.some(p => p.socketId === socketId);
-      if (hasPlayer) {
-        targetRoomCode = code;
-        targetGame = game;
-        break;
-      }
+    player.socketId = undefined;
+    if (game.status === 'PLAYING' && game.timerExpiresAt) {
+      game.pausedTurnRemainingMs = Math.max(0, game.timerExpiresAt - Date.now());
+      this.clearTurnTimer(game.roomCode);
+      game.timerExpiresAt = undefined;
     }
 
-    if (!targetGame || !targetRoomCode) return undefined;
-    if (targetGame.status === 'FINISHED') {
-      const player = targetGame.players.find(p => p.socketId === socketId);
-      if (player) {
-        const existing = this.disconnectTimeouts.get(player.playerId);
-        if (existing) clearTimeout(existing);
-
-        const timeout = setTimeout(() => {
-          this.disconnectTimeouts.delete(player.playerId);
-          this.cleanGame(targetRoomCode!);
-        }, 30000);
-
-        this.disconnectTimeouts.set(player.playerId, timeout);
-      }
-      return targetRoomCode;
-    }
-
-    const player = targetGame.players.find(p => p.socketId === socketId);
-    if (!player) return targetRoomCode;
-
-    // Freeze turn timer
-    this.clearTurnTimer(targetRoomCode);
-
-    // Save disconnect properties
-    targetGame.disconnectedUsername = player.username;
-    targetGame.disconnectExpiresAt = Date.now() + 30000;
+    player.disconnectExpiresAt = Date.now() + 30000;
+    this.updateDisconnectState(game);
 
     const timeout = setTimeout(async () => {
-      this.disconnectTimeouts.delete(player.playerId);
+      this.clearDisconnectTimer(player);
+      if (activeGames.get(game.roomCode) !== game || player.socketId) return;
 
-      // Verify the player is still disconnected
-      if (targetGame!.disconnectedUsername === player.username) {
-        const remainingPlayer = targetGame!.players.find(p => p.playerId !== player.playerId);
-        if (remainingPlayer) {
-          targetGame!.status = 'FINISHED';
-          targetGame!.winnerPlayerId = remainingPlayer.playerId;
-          targetGame!.disconnectedUsername = undefined;
-          targetGame!.disconnectExpiresAt = undefined;
-
-          await this.saveFinishedGame(targetGame!, {
-            playerId: remainingPlayer.playerId,
-            number: -1,
-            createdAt: new Date(),
-          });
-
-          if (this.onGameOver) {
-            this.onGameOver(targetRoomCode!, targetGame!);
-          }
-        }
+      if (game.status === 'WAITING') {
+        game.players = game.players.filter(p => p !== player);
+        this.updateDisconnectState(game);
+        if (game.players.length === 0) this.cleanGame(game.roomCode);
+        else this.onGameUpdated?.(game.roomCode, game);
+        return;
       }
+
+      const remainingPlayer = game.players.find(p => p !== player && p.socketId);
+      if (game.status === 'FINISHED' || !remainingPlayer) {
+        this.cleanGame(game.roomCode);
+        return;
+      }
+
+      game.status = 'FINISHED';
+      game.winnerPlayerId = remainingPlayer.playerId;
+      this.updateDisconnectState(game);
+      await this.saveFinishedGame(game, {
+        playerId: remainingPlayer.playerId,
+        number: -1,
+        createdAt: new Date(),
+      });
+      this.onGameOver?.(game.roomCode, game);
     }, 30000);
 
     this.disconnectTimeouts.set(player.playerId, timeout);
-    return targetRoomCode;
+    return game.roomCode;
   }
 
   private async getOrCreateUser(username: string): Promise<BingoUserDocument> {
-    let user = await this.userModel.findOne({ username }).exec();
-    if (!user) {
-      user = new this.userModel({ username });
-      await user.save();
-    }
-    return user;
+    return this.userModel.findOneAndUpdate(
+      { username },
+      { $setOnInsert: { username } },
+      { upsert: true, returnDocument: 'after' },
+    ).exec();
   }
 
   private async saveFinishedGame(game: ActiveGame, lastMove: any): Promise<void> {
